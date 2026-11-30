@@ -52,7 +52,13 @@ fn attr(req: &RequestInfo, s: Stat) -> FileAttr {
         } else {
             FileType::RegularFile
         },
-        perm: if s.dir { 0o755 } else { 0o644 },
+        perm: if s.dir {
+            0o755
+        } else if s.readonly {
+            0o444
+        } else {
+            0o644
+        },
         nlink: if s.dir { 2 } else { 1 },
         uid: req.uid,
         gid: req.gid,
@@ -131,8 +137,14 @@ impl FilesystemMT for Fuse {
         Ok(())
     }
 
-    fn open(&self, _req: RequestInfo, path: &Path, _flags: u32) -> ResultOpen {
-        self.0.open(&p(path))?;
+    fn open(&self, _req: RequestInfo, path: &Path, flags: u32) -> ResultOpen {
+        let path = p(path);
+        let s = self.0.open(&path)?;
+        let f = flags as c_int;
+        if s.readonly && ((f & libc::O_ACCMODE) != libc::O_RDONLY || (f & libc::O_TRUNC) != 0) {
+            self.0.close(&path);
+            return Err(E::Denied.into());
+        }
         Ok((0, DIRECT_IO))
     }
 

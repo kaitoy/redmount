@@ -1,4 +1,4 @@
-//! issue.md / comment_*.md / page.md <-> Redmine payloads.
+//! issue.md / comment_*.md / comments.md / page.md <-> Redmine payloads.
 use crate::redmine::{IdName, Issue, Journal, Meta, WikiPage};
 use anyhow::{Result, anyhow};
 use serde::Serialize;
@@ -120,6 +120,10 @@ pub fn template(meta: &Meta) -> String {
     format!("---\n{}---\n", yaml(editable(None, meta)))
 }
 
+pub fn has_notes(j: &Journal) -> bool {
+    j.notes.as_deref().is_some_and(|n| !n.trim().is_empty())
+}
+
 pub fn render_comment(j: &Journal) -> String {
     let ro = vec![
         ("author", y(&j.user.name)),
@@ -130,6 +134,25 @@ pub fn render_comment(j: &Journal) -> String {
         yaml(ro),
         j.notes.as_deref().unwrap_or("").replace("\r\n", "\n")
     )
+}
+
+pub fn render_comments(journals: &[Journal]) -> String {
+    let sections: Vec<String> = journals
+        .iter()
+        .filter(|j| has_notes(j))
+        .map(|j| {
+            let body = norm(j.notes.as_deref().unwrap_or(""));
+            format!(
+                "## comment_{} — {} ({})\n\n{body}",
+                j.id, j.user.name, j.created_on
+            )
+        })
+        .collect();
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", sections.join("\n\n---\n\n"))
+    }
 }
 
 pub fn parse_comment(text: &str) -> String {
@@ -510,5 +533,55 @@ mod tests {
     #[test]
     fn wiki_roundtrip_multibyte() {
         check_wiki_roundtrip("手順書", "ホーム", "見出し\r\n本文\r\n", "誤字修正");
+    }
+
+    #[test]
+    fn render_comments_format() {
+        let j = |id: u64, user: &str, created: &str, notes: Option<&str>| -> Journal {
+            serde_json::from_value(json!({
+                "id": id,
+                "user": { "id": 1, "name": user },
+                "notes": notes,
+                "created_on": created,
+            }))
+            .unwrap()
+        };
+
+        // Empty or property-only journals render empty
+        assert_eq!(render_comments(&[]), "");
+        assert_eq!(
+            render_comments(&[
+                j(1, "Alice", "2026-11-01T00:00:00Z", None),
+                j(2, "Bob", "2026-11-01T01:00:00Z", Some("   \r\n ")),
+            ]),
+            ""
+        );
+
+        // Single comment normalizes CRLF and has no separator
+        assert_eq!(
+            render_comments(&[j(
+                456,
+                "Alice",
+                "2026-11-02T00:00:00Z",
+                Some("Line 1\r\nLine 2\r\n\r\n"),
+            )]),
+            "## comment_456 — Alice (2026-11-02T00:00:00Z)\n\nLine 1\nLine 2\n"
+        );
+
+        // Multiple comments skip empty-notes journals and preserve multibyte text
+        assert_eq!(
+            render_comments(&[
+                j(10, "Alice", "2026-11-02T00:00:00Z", Some("First\r\n")),
+                j(11, "System", "2026-11-02T01:00:00Z", None),
+                j(
+                    12,
+                    "山田 太郎",
+                    "2026-11-03T09:30:00Z",
+                    Some("確認しました。\r\n次へ進みます。")
+                ),
+            ]),
+            "## comment_10 — Alice (2026-11-02T00:00:00Z)\n\nFirst\n\n---\n\n\
+             ## comment_12 — 山田 太郎 (2026-11-03T09:30:00Z)\n\n確認しました。\n次へ進みます。\n"
+        );
     }
 }

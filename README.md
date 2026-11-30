@@ -30,6 +30,7 @@ The examples below use Windows paths; on Linux/macOS they are `~/redmine/Bug/123
 ```
 R:\Bug\123 Login fails\issue.md          Fields (front matter) + description
 R:\Bug\123 Login fails\comment_456.md    One file per comment
+R:\Bug\123 Login fails\comments.md       All comments in one file (read-only, when comments exist)
 R:\Bug\123 Login fails\attachments\      Attachments
 R:\Bug\_closed\98 Old crash\             Closed issues (the tracker folder lists open ones only)
 R:\_wiki\Wiki\page.md                    Wiki page (front matter + body, when wiki module is enabled)

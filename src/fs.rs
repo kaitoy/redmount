@@ -1,8 +1,8 @@
-//! OS-neutral filesystem core: `\<tracker>\<id subject>\{issue.md, comment_<journal>.md, attachments\*}`
+//! OS-neutral filesystem core: `\<tracker>\<id subject>\{issue.md, comment_<journal>.md, comments.md, attachments\*}`
 //! and `\_wiki\<page title>\{page.md, attachments\*}`.
 //! Paths always use `\`; `win.rs` (WinFsp) and `fuse.rs` (FUSE) adapt it to the OS.
 use crate::markdown;
-use crate::redmine::{Api, Attachment, Issue, Journal, Meta, WikiIndexEntry, WikiPage};
+use crate::redmine::{Api, Attachment, Issue, Meta, WikiIndexEntry, WikiPage};
 use anyhow::{Context, anyhow, bail};
 use reqwest::Method;
 use serde_json::json;
@@ -50,6 +50,7 @@ pub struct Stat {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub ino: u64,
     pub dir: bool,
+    pub readonly: bool,
     pub size: u64,
     pub created: u64,
     pub modified: u64,
@@ -66,6 +67,8 @@ enum Node {
     Pending(u64),
     IssueMd(u64),
     Comment(u64, u64),
+    /// Read-only combined view of all comments on an issue (`comments.md`).
+    Comments(u64),
     AttachDir(u64),
     Attachment(u64, u64),
     /// `\_wiki`
@@ -499,9 +502,17 @@ impl RedmineFs {
         let key = format!("#{id}\\{}", c[2..].join("\\"));
         let node = match (c.len(), c[2].as_str()) {
             (3, "issue.md") => Some(Node::IssueMd(id)),
+            (3, "comments.md") if issue.journals.iter().any(markdown::has_notes) => {
+                Some(Node::Comments(id))
+            }
             (3, "attachments") => Some(Node::AttachDir(id)),
             (3, name) => comment_id(name)
-                .filter(|j| issue.journals.iter().any(|x| x.id == *j && has_notes(x)))
+                .filter(|j| {
+                    issue
+                        .journals
+                        .iter()
+                        .any(|x| x.id == *j && markdown::has_notes(x))
+                })
                 .map(|j| Node::Comment(id, j)),
             (4, "attachments") => att_names(&issue.attachments)
                 .into_iter()
@@ -528,6 +539,10 @@ impl RedmineFs {
                 let i = self.must_issue(st, *id)?;
                 markdown::render_comment(i.journals.iter().find(|x| x.id == *j).ok_or_else(nf)?)
                     .into_bytes()
+            }
+            Node::Comments(id) => {
+                let i = self.must_issue(st, *id)?;
+                markdown::render_comments(&i.journals).into_bytes()
             }
             Node::WikiMd(title) => {
                 markdown::render_wiki(&self.must_wiki_page(st, title)?).into_bytes()
@@ -563,6 +578,17 @@ impl RedmineFs {
                     .find(|x| x.id == *j)
                     .map_or(EPOCH, |x| ft(&x.created_on));
                 finfo(ino, false, len, t, t)
+            }
+            Node::Comments(id) => {
+                let len = self.render(st, node)?.len() as u64;
+                let i = self.must_issue(st, *id)?;
+                let mut notes = i.journals.iter().filter(|j| markdown::has_notes(j));
+                let created = notes
+                    .next()
+                    .map_or_else(|| ft(&i.created_on), |j| ft(&j.created_on));
+                let last = notes.next_back().map_or(created, |j| ft(&j.created_on));
+                let modified = ft(&i.updated_on).max(last);
+                finfo_ro(ino, len, created, modified)
             }
             Node::Attachment(id, att) => {
                 let i = self.must_issue(st, *id)?;
@@ -669,11 +695,19 @@ impl RedmineFs {
                         self.info(st, &Node::AttachDir(id), &format!("#{id}\\attachments"))?,
                     ),
                 ];
-                for j in i.journals.iter().filter(|j| has_notes(j)) {
+                let mut has_comment = false;
+                for j in i.journals.iter().filter(|j| markdown::has_notes(j)) {
+                    has_comment = true;
                     let name = format!("comment_{}.md", j.id);
                     v.push((
                         name.clone(),
                         self.info(st, &Node::Comment(id, j.id), &format!("#{id}\\{name}"))?,
+                    ));
+                }
+                if has_comment {
+                    v.push((
+                        "comments.md".to_string(),
+                        self.info(st, &Node::Comments(id), &format!("#{id}\\comments.md"))?,
                     ));
                 }
                 v
@@ -1041,10 +1075,12 @@ impl RedmineFs {
 /// Operations the OS adapters call. Each one takes the global lock once.
 impl RedmineFs {
     #[cfg(windows)]
-    pub fn is_dir(&self, path: &str) -> Res<bool> {
+    pub fn attrs(&self, path: &str) -> Res<(bool, bool)> {
         let mut st = self.lock();
         let (node, key) = self.must_resolve(&mut st, path)?;
-        Ok(node.is_dir() || st.local.get(&key).is_some_and(|e| e.dir))
+        let dir = node.is_dir() || st.local.get(&key).is_some_and(|e| e.dir);
+        let readonly = matches!(node, Node::Comments(_));
+        Ok((dir, readonly))
     }
 
     pub fn stat(&self, path: &str) -> Res<Stat> {
@@ -1102,6 +1138,9 @@ impl RedmineFs {
         // _closed, wiki pages, and local entries) so `mkdir -p` never shadows a real issue folder.
         if self.resolve(&mut st, path)?.is_some() {
             return Err(E::Exists);
+        }
+        if matches!(pnode, Node::IssueDir(_)) && !dir && is_comments_md(name) {
+            return Err(E::Denied);
         }
         let lname = name.to_lowercase();
         let key = format!("{pkey}\\{lname}");
@@ -1189,6 +1228,9 @@ impl RedmineFs {
             (Node::WikiPending, Node::WikiRoot, None) => {
                 format!("{pkey}\\{}", to_name.to_lowercase())
             }
+            (Node::Local, Node::IssueDir(_), None) if is_comments_md(to_name) => {
+                return Err(E::Denied);
+            }
             (
                 Node::Local,
                 Node::IssueDir(_)
@@ -1207,6 +1249,7 @@ impl RedmineFs {
                 _,
                 Some((Node::Local | Node::IssueMd(_) | Node::Comment(..) | Node::WikiMd(_), k)),
             ) if replace_if_exists => k.clone(),
+            (_, _, Some((Node::Comments(_), _))) if replace_if_exists => return Err(E::Denied),
             (_, _, Some(_)) => return Err(E::Exists),
             _ => return Err(E::Denied),
         };
@@ -1260,7 +1303,7 @@ impl RedmineFs {
                 self.wiki_blob(&mut st, title, *att)?;
                 None
             }
-            Node::IssueMd(_) | Node::Comment(..) | Node::WikiMd(_) => {
+            Node::IssueMd(_) | Node::Comment(..) | Node::Comments(_) | Node::WikiMd(_) => {
                 Some(self.render(&mut st, &node)?)
             }
             _ => None,
@@ -1340,10 +1383,6 @@ fn utf8(d: &[u8]) -> anyhow::Result<&str> {
     std::str::from_utf8(d).map_err(|_| anyhow!("Please save as UTF-8"))
 }
 
-fn has_notes(j: &Journal) -> bool {
-    j.notes.as_deref().is_some_and(|n| !n.trim().is_empty())
-}
-
 fn sanitize(s: &str, max: usize) -> String {
     let s: String = s
         .chars()
@@ -1381,6 +1420,10 @@ fn is_new_comment(name: &str) -> bool {
     name.eq_ignore_ascii_case("comment.md")
 }
 
+fn is_comments_md(name: &str) -> bool {
+    name.eq_ignore_ascii_case("comments.md")
+}
+
 /// Attachment file names; duplicates get an `<id>_` prefix.
 fn att_names(atts: &[Attachment]) -> Vec<(String, &Attachment)> {
     atts.iter()
@@ -1416,6 +1459,18 @@ fn finfo(ino: u64, dir: bool, size: u64, created: u64, modified: u64) -> Stat {
     Stat {
         ino,
         dir,
+        readonly: false,
+        size,
+        created,
+        modified,
+    }
+}
+
+fn finfo_ro(ino: u64, size: u64, created: u64, modified: u64) -> Stat {
+    Stat {
+        ino,
+        dir: false,
+        readonly: true,
         size,
         created,
         modified,
@@ -1698,5 +1753,158 @@ mod tests {
         assert!(inos.iter().all(|&x| x != 0));
         let unique: std::collections::HashSet<u64> = inos.iter().copied().collect();
         assert_eq!(unique.len(), inos.len());
+    }
+
+    #[test]
+    fn comments_md_readonly_and_visibility() {
+        let api = Api::new("http://127.0.0.1:9", "k").unwrap();
+        let meta = Meta {
+            trackers: vec![IdName {
+                id: 1,
+                name: "Bug".into(),
+            }],
+            ..Default::default()
+        };
+        let fs = RedmineFs::new(api, meta, String::new());
+
+        let issue_no_notes: Issue = serde_json::from_value(json!({
+            "id": 20,
+            "tracker": {"id": 1, "name": "Bug"},
+            "status": {"id": 1, "name": "New"},
+            "priority": {"id": 2, "name": "Normal"},
+            "author": {"id": 1, "name": "Admin"},
+            "subject": "No comments",
+            "created_on": "2026-01-01T00:00:00Z",
+            "updated_on": "2026-01-01T00:00:00Z",
+            "journals": [
+                {"id": 1, "user": {"id": 1, "name": "Admin"}, "notes": null, "created_on": "2026-01-02T00:00:00Z"},
+                {"id": 2, "user": {"id": 1, "name": "Admin"}, "notes": "   ", "created_on": "2026-01-03T00:00:00Z"}
+            ]
+        }))
+        .unwrap();
+        let issue_with_notes: Issue = serde_json::from_value(json!({
+            "id": 21,
+            "tracker": {"id": 1, "name": "Bug"},
+            "status": {"id": 1, "name": "New"},
+            "priority": {"id": 2, "name": "Normal"},
+            "author": {"id": 1, "name": "Admin"},
+            "subject": "Has comments",
+            "created_on": "2026-01-01T00:00:00Z",
+            "updated_on": "2026-01-05T00:00:00Z",
+            "journals": [
+                {"id": 100, "user": {"id": 1, "name": "Alice"}, "notes": "First\r\nline", "created_on": "2026-01-02T00:00:00Z"},
+                {"id": 101, "user": {"id": 2, "name": "System"}, "notes": "", "created_on": "2026-01-03T00:00:00Z"},
+                {"id": 102, "user": {"id": 3, "name": "Bob"}, "notes": "Second", "created_on": "2026-01-04T00:00:00Z"}
+            ]
+        }))
+        .unwrap();
+        {
+            let mut st = fs.lock();
+            st.issues.insert(20, (Instant::now(), Some(issue_no_notes)));
+            st.issues
+                .insert(21, (Instant::now(), Some(issue_with_notes)));
+        }
+
+        // Issue without noted comments hides comments.md and blocks creating/renaming into it
+        let entries_20: Vec<_> = fs
+            .read_dir("\\Bug\\20")
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(entries_20, vec!["attachments", "issue.md"]);
+        assert_eq!(fs.stat("\\Bug\\20\\comments.md").unwrap_err(), E::NotFound);
+        assert_eq!(
+            fs.create("\\Bug\\20\\comments.md", false).unwrap_err(),
+            E::Denied
+        );
+        fs.create("\\Bug\\20\\tmp.md", false).unwrap();
+        fs.close("\\Bug\\20\\tmp.md");
+        assert_eq!(
+            fs.rename("\\Bug\\20\\tmp.md", "\\Bug\\20\\comments.md", false)
+                .unwrap_err(),
+            E::Denied
+        );
+        assert_eq!(
+            fs.rename("\\Bug\\20\\tmp.md", "\\Bug\\20\\Comments.MD", true)
+                .unwrap_err(),
+            E::Denied
+        );
+
+        // Issue with comments lists comments.md alongside comment_N.md
+        let entries_21: Vec<_> = fs
+            .read_dir("\\Bug\\21")
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            entries_21,
+            vec![
+                "attachments",
+                "comment_100.md",
+                "comment_102.md",
+                "comments.md",
+                "issue.md"
+            ]
+        );
+
+        // Stat, timestamps, readonly flag, and _closed path resolution
+        let path = "\\Bug\\21\\comments.md";
+        let st = fs.stat(path).unwrap();
+        assert!(!st.dir && st.readonly);
+        assert_eq!(st.created, ft("2026-01-02T00:00:00Z"));
+        assert_eq!(st.modified, ft("2026-01-05T00:00:00Z"));
+        assert_eq!(
+            fs.stat("\\Bug\\_closed\\21\\comments.md").unwrap().ino,
+            st.ino
+        );
+
+        // Open and chunked read return combined Markdown
+        let expected = "## comment_100 — Alice (2026-01-02T00:00:00Z)\n\nFirst\nline\n\n---\n\n\
+                        ## comment_102 — Bob (2026-01-04T00:00:00Z)\n\nSecond\n";
+        assert_eq!(st.size, expected.len() as u64);
+        fs.open(path).unwrap();
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 16];
+        let mut off = 0u64;
+        loop {
+            let n = fs.read(path, &mut chunk, off).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+            off += n as u64;
+        }
+        fs.close(path);
+        assert_eq!(std::str::from_utf8(&out).unwrap(), expected);
+
+        // All mutating operations on comments.md are rejected
+        assert_eq!(
+            fs.write(path, b"nope", 0, false, false).unwrap_err(),
+            E::Denied
+        );
+        assert_eq!(fs.set_size(path, 0, false).unwrap_err(), E::Denied);
+        assert_eq!(fs.check_delete(path).unwrap_err(), E::Denied);
+        assert_eq!(fs.create(path, false).unwrap_err(), E::Exists);
+        assert_eq!(
+            fs.rename(path, "\\Bug\\21\\other.md", false).unwrap_err(),
+            E::Denied
+        );
+        fs.create("\\Bug\\21\\tmp.md", false).unwrap();
+        fs.close("\\Bug\\21\\tmp.md");
+        assert_eq!(
+            fs.rename("\\Bug\\21\\tmp.md", path, true).unwrap_err(),
+            E::Denied
+        );
+        assert_eq!(
+            fs.rename("\\Bug\\21\\tmp.md", path, false).unwrap_err(),
+            E::Exists
+        );
+
+        // attachments\comments.md is still allowed as an attachment filename
+        fs.create("\\Bug\\21\\attachments\\comments.md", false)
+            .unwrap();
+        fs.close("\\Bug\\21\\attachments\\comments.md");
     }
 }

@@ -18,6 +18,7 @@ use winfsp::{FspError, U16CStr};
 
 type Res<T> = winfsp::Result<T>;
 
+const READONLY: u32 = 0x01; // FILE_ATTRIBUTE_READONLY
 const DIR: u32 = 0x10; // FILE_ATTRIBUTE_DIRECTORY
 const FILE: u32 = 0x20; // FILE_ATTRIBUTE_ARCHIVE
 const FILE_DIRECTORY_FILE: u32 = 0x1;
@@ -39,9 +40,19 @@ impl From<E> for FspError {
     }
 }
 
+fn attrs_bits(dir: bool, readonly: bool) -> u32 {
+    if dir {
+        DIR
+    } else if readonly {
+        FILE | READONLY
+    } else {
+        FILE
+    }
+}
+
 fn fi(s: Stat) -> FileInfo {
     FileInfo {
-        file_attributes: if s.dir { DIR } else { FILE },
+        file_attributes: attrs_bits(s.dir, s.readonly),
         file_size: s.size,
         allocation_size: s.size.div_ceil(4096) * 4096,
         creation_time: s.created,
@@ -102,12 +113,12 @@ impl FileSystemContext for WinFs {
         security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Res<FileSecurity> {
-        let dir = self.fs.is_dir(&file_name.to_string_lossy())?;
+        let (dir, readonly) = self.fs.attrs(&file_name.to_string_lossy())?;
         self.copy_sd(security_descriptor);
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: self.sd.len() as u64,
-            attributes: if dir { DIR } else { FILE },
+            attributes: attrs_bits(dir, readonly),
         })
     }
 

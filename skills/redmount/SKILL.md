@@ -1,6 +1,6 @@
 ---
 name: redmount
-description: Use when reading, searching, creating, updating, closing or commenting on Redmine issues, or reading/creating/updating Redmine wiki pages through a redmount-mounted drive or directory (e.g. `R:\`, `~/redmine`), where each issue is a folder holding `issue.md` and `comment_N.md` and each wiki page is under `_wiki\<Title>\page.md`.
+description: Use when reading, searching, creating, updating, closing or commenting on Redmine issues, or reading/creating/updating Redmine wiki pages through a redmount-mounted drive or directory (e.g. `R:\`, `~/redmine`), where each issue is a folder holding `issue.md`, `comments.md`, and `comment_N.md` and each wiki page is under `_wiki\<Title>\page.md`.
 ---
 
 # Operating Redmine through redmount
@@ -13,7 +13,8 @@ If you don't know the mount path, ask the user. Don't start or stop redmount you
 
 ```
 <mount>\<tracker>\<id> <subject>\issue.md           Fields (front matter) + description
-<mount>\<tracker>\<id> <subject>\comment_<N>.md     One file per existing comment
+<mount>\<tracker>\<id> <subject>\comment_<N>.md     One file per existing comment (editable)
+<mount>\<tracker>\<id> <subject>\comments.md        All comments combined (read-only; present when comments exist)
 <mount>\<tracker>\<id> <subject>\attachments\       Attachments
 <mount>\<tracker>\_closed\<id> <subject>\           Closed issues
 <mount>\_wiki\<title>\page.md                       Wiki page (front matter + body, if wiki enabled)
@@ -81,6 +82,7 @@ Page body in Markdown/Textile, as Redmine stores it.
 
 | Goal | Do this |
 |---|---|
+| Read all comments on an issue | Read `comments.md` (read-only; only present when the issue has comments). Each heading shows `comment_<N>`, matching the editable file name. |
 | Update an issue | Read `issue.md`, edit it in place, save. Only changed fields are sent. |
 | Close / change status | Set `status:` to the target status. A closed issue moves under `_closed`. |
 | Add a comment | Write a new file `comment.md` in the issue folder with the comment text (no front matter needed). After sending it is replaced by `comment_<N>.md`. |
@@ -105,6 +107,7 @@ Saving blocks until Redmine answers. Then check whether `<file name>.error.txt` 
 
 ## Don't
 
+- Don't try to write to or delete `comments.md`; it is read-only. To add a comment write `comment.md`, and to edit an existing comment edit `comment_<N>.md`.
 - Don't create scratch or note files in the mount expecting them to be saved: any file other than `issue.md`, `comment.md`, `comment_<N>.md`, `page.md` and attachments is kept in memory only and lost on unmount.
 - Don't try to delete issues, comments, wiki pages, or attachments; it isn't supported. Deleting an `issue.md`, `page.md`, or comment with unsent edits just discards those edits.
 - Don't edit the read-only section; it is ignored. The one exception is changing `updated_on` / `version` to overwrite after a conflict, and only when the user explicitly asks for it.
